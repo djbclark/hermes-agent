@@ -1062,6 +1062,30 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     state.message_ids.close()
                 await conn.session_update(session_id, update)
 
+            # Evaluate standing /goal continuation AFTER delivering the visible response so
+            # completion notices follow the assistant turn and session/cancel pauses cleanly.
+            try:
+                goal_decision = await asyncio.to_thread(
+                    self._evaluate_acp_goal_after_turn,
+                    state,
+                    session_id,
+                    final_response,
+                    cancelled=cancelled,
+                    interrupted=interrupted,
+                )
+            except Exception:
+                logger.debug("ACP post-turn goal evaluation failed for %s", session_id, exc_info=True)
+                goal_decision = None
+            if isinstance(goal_decision, dict):
+                notice = goal_decision.get("message") or ""
+                if notice and conn:
+                    await conn.session_update(session_id, acp.update_agent_message_text(notice))
+                cont_prompt = goal_decision.get("continuation_prompt") or ""
+                if not cancelled and goal_decision.get("should_continue") and cont_prompt:
+                    from acp_adapter.commands import _queue_prompt
+
+                    _queue_prompt(state, cont_prompt)
+
         finally:
             # Go idle before draining so recursive prompt() calls can acquire the session.
             with state.runtime_lock:
@@ -1078,6 +1102,32 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             )
         await self._send_usage_update(state)
         return PromptResponse(stop_reason="cancelled" if cancelled else "end_turn", usage=usage)
+
+    def _evaluate_acp_goal_after_turn(
+        self, state: SessionState, session_id: str, final_response: str, *, cancelled: bool, interrupted: bool
+    ) -> dict | None:
+        """Pause an active goal on session/cancel, or run the goal judge after a completed turn."""
+        mgr = self._goal_manager_for_state(state)
+        if mgr is None or not mgr.is_active():
+            return None
+        if cancelled:
+            mgr.pause(reason="cancelled")
+            self._clear_queued_goal_continuations(state)
+            return {"should_continue": False, "message": "⏸️ Standing goal paused (cancelled)."}
+        if interrupted or not (final_response or "").strip():
+            return None
+        bg_procs, active_deleg = None, 0
+        with contextlib.suppress(Exception):
+            from hermes_cli.goals import count_active_delegations, gather_background_processes
+
+            bg_procs = gather_background_processes(owner_task_id=session_id)
+            active_deleg = count_active_delegations(session_id)
+        return mgr.evaluate_after_turn(
+            final_response,
+            user_initiated=True,
+            background_processes=bg_procs,
+            active_delegations=active_deleg,
+        )
 
     async def _drain_queued_prompts(self, state: SessionState, session_id: str, conn: Any) -> None:
         """Run queued prompts while the session is idle. Reached from ``_finish_turn`` and

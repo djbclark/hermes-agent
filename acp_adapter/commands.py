@@ -66,6 +66,16 @@ class SlashCommandsMixin:
             "Queue a prompt to run after the current turn finishes",
             "prompt to run next",
         ),
+        "goal": (
+            "Set or manage a standing goal for this session",
+            "Set, inspect, pause, resume, or clear a standing goal",
+            "<goal text | status | pause | resume | clear>",
+        ),
+        "subgoal": (
+            "Add, list, remove, or clear subgoals on the active goal",
+            "Manage subgoals attached to the active standing goal",
+            "<text | remove N | clear>",
+        ),
         "version": ("Show Hermes version", "Show Hermes version", None),
     }
 
@@ -305,6 +315,76 @@ class SlashCommandsMixin:
         if not queued_text:
             return "Usage: /queue <prompt>"
         return f"Queued for the next turn. ({_queue_prompt(state, queued_text)} queued)"
+
+    def _goal_manager_for_state(self, state: SessionState):
+        from hermes_cli.goals import GoalManager
+
+        sid = getattr(state, "session_id", None)
+        if not sid:
+            return None
+        return GoalManager(session_id=sid)
+
+    @staticmethod
+    def _clear_queued_goal_continuations(state: SessionState) -> int:
+        from hermes_cli.goals import CONTINUATION_PROMPT_TEMPLATE
+
+        header = CONTINUATION_PROMPT_TEMPLATE.splitlines()[0]
+        with state.runtime_lock:
+            before = len(state.queued_prompts)
+            state.queued_prompts[:] = [
+                p for p in state.queued_prompts if not str(p).startswith(header)
+            ]
+            return before - len(state.queued_prompts)
+
+    def _cmd_goal(self, args: str, state: SessionState) -> str:
+        from hermes_cli.goal_command import dispatch_goal_command
+        from hermes_cli.goals import last_user_message_from_db
+
+        mgr = self._goal_manager_for_state(state)
+        if mgr is None:
+            return "Standing goals are unavailable for this session."
+        result = dispatch_goal_command(
+            mgr,
+            args or "",
+            authorize_gate=lambda: None,
+            last_user_message=last_user_message_from_db(getattr(mgr, "session_id", None)),
+        )
+        if result.clear_pending:
+            self._clear_queued_goal_continuations(state)
+        if result.prompt:
+            _queue_prompt(state, result.prompt)
+        return result.output
+
+    def _cmd_subgoal(self, args: str, state: SessionState) -> str:
+        mgr = self._goal_manager_for_state(state)
+        if mgr is None:
+            return "Standing goals are unavailable for this session."
+        if not mgr.has_goal():
+            return "No active goal set. Start one with /goal <objective> first."
+        cleaned = (args or "").strip()
+        if not cleaned:
+            return f"{mgr.status_line()}\n{mgr.render_subgoals()}"
+        tokens = cleaned.split(None, 1)
+        verb = tokens[0].lower()
+        rest = tokens[1].strip() if len(tokens) > 1 else ""
+        if verb == "remove":
+            if not rest:
+                return "Usage: /subgoal remove <number>"
+            try:
+                idx = int(rest.split()[0])
+            except ValueError:
+                return "Usage: /subgoal remove <number>"
+            try:
+                return mgr.remove_subgoal(idx)
+            except (RuntimeError, ValueError) as exc:
+                return f"Subgoal error: {exc}"
+        if verb == "clear":
+            removed = mgr.clear_subgoals()
+            return f"Cleared {removed} subgoal(s)." if removed else "No subgoals to clear."
+        try:
+            return mgr.add_subgoal(cleaned)
+        except (RuntimeError, ValueError) as exc:
+            return f"Subgoal error: {exc}"
 
     def _cmd_version(self, args: str, state: SessionState) -> str:
         from hermes_cli.version_info import get_version_info
